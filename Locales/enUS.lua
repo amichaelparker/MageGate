@@ -152,6 +152,8 @@ L["AUTO_SUMM"]					= "Auto-summon"
 L["AUTO_SUMM_DESC"]				= "Sets auto-summon is turned on."
 L["SUMMON_SOUND_ON"]			= "Summoning Sound"
 L["SUMMON_SOUND_ON_DESC"]		= "Sets if summoning sound is on."
+L["RITUAL_SOUND_ON"]			= "Warlock Summon Sound"
+L["RITUAL_SOUND_ON_DESC"]		= "Ring turns while a warlock in your group casts Ritual of Summoning, and the gate opens when the portal appears."
 L["SUMMON_SOUND"]				= "Summoning Sound"
 L["SUMMON_SOUND_DESC"]			= "Set the sound effect of being summoned."
 

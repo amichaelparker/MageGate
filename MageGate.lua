@@ -301,6 +301,16 @@ local portalsID = {}
 
 
 -- ========================================================================================================================================================= --
+-- Warlock Ritual of Summoning (sounds: see "Warlock Ritual of Summoning" further down)
+-- ========================================================================================================================================================= --
+-- Spell IDs: 698 is retail's Ritual of Summoning. WoW: Forever's is unverified;
+-- `/mgate debug` prints it ("known ritual" once it's in this table). If Forever
+-- uses a different ID, PruneMissingSpells drops 698 and nothing plays.
+local ritualIDs = {
+	[698] = true,
+}
+
+-- ========================================================================================================================================================= --
 -- Dropdown Menu Values
 -- ========================================================================================================================================================= --
 local PortalValues =	{"SG-1", "SG-A", "SG-U"}
@@ -484,7 +494,11 @@ local defaults = {
 									},
 		SummonSFX				=	{	Active	= true,
 										Level	= 4,
-										Sound	= 2
+										Sound	= 5		-- Kawoosh (was 2, Asguard). AceDB only saves changed values, so anyone who never picked one gets the new default.
+									},
+		-- Warlock Ritual of Summoning in your group: ring turns while it's cast, Kawoosh when the portal opens.
+		RitualSFX				=	{	Active	= true,
+										Level	= 4
 									},
 		PortalTracking			=	{	Alpha		= 1.0,
 										WorldMap	= false,
@@ -865,6 +879,12 @@ local FeatureOptions = {
 			order = 5,
 			set = function (info, val) MageGate.db.profile.SummonSFX.Active = val end,
 			get = function () return MageGate.db.profile.SummonSFX.Active end},
+		RitualSFXAct = {type = "toggle",
+			name = L["RITUAL_SOUND_ON"],
+			desc = L["RITUAL_SOUND_ON_DESC"],
+			order = 5,
+			set = function (info, val) MageGate.db.profile.RitualSFX.Active = val end,
+			get = function () return MageGate.db.profile.RitualSFX.Active end},
 		SummonSound=	{
 			type = "select",
 			style = "dropdown",
@@ -873,7 +893,7 @@ local FeatureOptions = {
 			order = 5,
 			set = function(info,value) MageGate.db.profile.SummonSFX.Sound = value end,
 			get = function () return MageGate.db.profile.SummonSFX.Sound end,
-			values = {"Rings","Asguard","Star Trek TOS","Chrono"}
+			values = {"Rings","Asguard","Star Trek TOS","Chrono","Kawoosh"}
 		},
 		SummonSoundLevel=	{
 			type = "select",
@@ -1187,7 +1207,7 @@ end
 -- Index = position in the "Summon sound" dropdown (which has no "None").
 -- The old code was off by one: picking Asguard played Rings, and Rings
 -- played nothing.
-local SUMMON_SOUNDS = { "rings", "asguard-tele", "st-tos-trans", "chrono" }
+local SUMMON_SOUNDS = { "rings", "asguard-tele", "st-tos-trans", "chrono", "open" } -- "open" = the Kawoosh
 
 function MageGate:SummSound()
 	-- Special thanks to Garshaw of Mok`Nathal for this idea.
@@ -1231,7 +1251,7 @@ local function DebugSpell(event, unitID, spellID)
 	if debugSpells and unitID == "player" and IsValidSpellID(spellID) then
 		local info = C_Spell.GetSpellInfo(spellID)
 		MageGate:Mprint(("%s: %s = %d (%s)"):format(event, info and info.name or "?", spellID,
-			portalsID[spellID] and "known portal" or teleportsID[spellID] and "known teleport" or "not in MageGate's tables"))
+			portalsID[spellID] and "known portal" or teleportsID[spellID] and "known teleport" or ritualIDs[spellID] and "known ritual" or "not in MageGate's tables"))
 	end
 end
 
@@ -1304,6 +1324,7 @@ end
 function MageGate:OnInitialize()
 	PruneMissingSpells(teleportsID)
 	PruneMissingSpells(portalsID)
+	PruneMissingSpells(ritualIDs)
 
 	MageGate:FillTeleDefaults()
 	MageGate:FillPortalDefaults()
@@ -1546,10 +1567,109 @@ end
 --@param rank
 --@param lineID
 --@param spellID
+-- ========================================================================================================================================================== --
+--									Warlock Ritual of Summoning
+-- ========================================================================================================================================================== --
+-- A warlock summon is a gate too: the warlock "dials" while casting the
+-- ritual, and the portal "opens" when the cast finishes. Kept apart from the
+-- mage portal code on purpose: that code assumes the caster is YOU, while a
+-- ritual is usually cast by someone else in your group.
+--
+-- The spell list (ritualIDs) lives up with the portal and teleport tables,
+-- because OnInitialize and /mgate debug use it before this point in the file.
+
+local ritualDials  = {}	-- cast key -> timers + sound handle while the ring turns
+local ritualOpened = {}	-- cast key -> true for a few seconds, so one cast Kawooshes once
+
+--- Only your own group. Every warlock in a city summoning a stranger would
+-- otherwise set it off (nameplates and your target fire these events too).
+local function IsGroupUnit(unitID)
+	return unitID == "player" or unitID:match("^party%d+$") ~= nil or unitID:match("^raid%d+$") ~= nil
+end
+
+--- One key per cast. In a raid the same cast arrives as both "party1" and
+-- "raid3"; the cast GUID (lineID) is the same for both, so it dedupes them.
+local function RitualKey(unitID, lineID)
+	if lineID ~= nil and not IsSecret(lineID) then
+		return tostring(lineID)
+	end
+	return UnitName(unitID) .. "-ritual"
+end
+
+--- Stop the turning ring. Returns true if a dial was actually running.
+local function StopRitualDial(key, silence)
+	local dial = ritualDials[key]
+	if not dial then return false end
+	MageGate:CancelTimer(dial.startTimer, true)
+	if dial.loopTimer then MageGate:CancelTimer(dial.loopTimer, true) end
+	MageGate:CancelTimer(dial.safetyTimer, true)
+	if silence and dial.handle then StopSound(dial.handle) end
+	ritualDials[key] = nil
+	return true
+end
+
+--- Cast started: ring start, then keep turning until it finishes or fails.
+local function StartRitualDial(unitID, lineID)
+	local key = RitualKey(unitID, lineID)
+	if ritualDials[key] then return end	-- same cast seen through a second unit token
+	local level = soundLevels[MageGate.db.profile.RitualSFX.Level]
+	local start, turning = soundEffectTable["ring-start-1"], soundEffectTable["ring-turning-1"]
+	local dial = {}
+	local function turn()
+		local _, h = PlaySoundFile(turning.fileName, level)
+		dial.handle = h
+	end
+	local _, handle = PlaySoundFile(start.fileName, level)
+	dial.handle = handle
+	dial.startTimer = MageGate:ScheduleTimer(function()
+		turn()
+		dial.loopTimer = MageGate:ScheduleRepeatingTimer(turn, turning.length)
+	end, start.length)
+	-- If the end event never reaches us (out of range, zoning), don't spin forever.
+	dial.safetyTimer = MageGate:ScheduleTimer(function() StopRitualDial(key, true) end, 20)
+	ritualDials[key] = dial
+end
+
+--- Cast finished: the portal is open.
+local function OpenRitual(unitID, lineID)
+	local key = RitualKey(unitID, lineID)
+	StopRitualDial(key, true)
+	if ritualOpened[key] then return end
+	ritualOpened[key] = true
+	MageGate:ScheduleTimer(function() ritualOpened[key] = nil end, 10)
+	MageGate:DoFx(soundEffectTable["open"].fileName, soundLevels[MageGate.db.profile.RitualSFX.Level])
+end
+
+--- Cast interrupted or failed: dial abort, but only if we were dialing.
+local function AbortRitual(unitID, lineID)
+	if StopRitualDial(RitualKey(unitID, lineID), true) then
+		MageGate:DoFx(soundEffectTable["abort1"].fileName, soundLevels[MageGate.db.profile.RitualSFX.Level])
+	end
+end
+
+--- Shared front door for the four spellcast handlers.
+-- @return true if this was a ritual event (handled or deliberately ignored),
+--   so the caller should stop; false for every other spell.
+local function HandleRitual(event, unitID, lineID, spellID)
+	if not ritualIDs[spellID] then return false end
+	if not (MageGate.db.profile.RitualSFX.Active and IsGroupUnit(unitID)) then return true end
+	if event == "START" then
+		StartRitualDial(unitID, lineID)
+	elseif event == "SUCCEEDED" then
+		OpenRitual(unitID, lineID)
+	else
+		AbortRitual(unitID, lineID)
+	end
+	return true
+end
+
 function MageGate:UNIT_SPELLCAST_START(eveName, unitID, lineID, spellID)
 
 	DebugSpell("START", unitID, spellID)
 	if not ShouldHandle(unitID, spellID) then
+		return
+	end
+	if HandleRitual("START", unitID, lineID, spellID) then
 		return
 	end
 
@@ -1608,6 +1728,9 @@ function MageGate:UNIT_SPELLCAST_SUCCEEDED(eveName, unitID, lineID, spellID)
 
 	DebugSpell("SUCCEEDED", unitID, spellID)
 	if not ShouldHandle(unitID, spellID) then
+		return
+	end
+	if HandleRitual("SUCCEEDED", unitID, lineID, spellID) then
 		return
 	end
 	if unitID ~= nil  and spellID ~= nil and UnitName(unitID)~= nil then
@@ -1704,6 +1827,9 @@ function MageGate:UNIT_SPELLCAST_INTERRUPTED(eveName, unitID, lineID, spellID)
 	if not ShouldHandle(unitID, spellID) then
 		return
 	end
+	if HandleRitual("INTERRUPTED", unitID, lineID, spellID) then
+		return
+	end
 	if UnitName(unitID) ~= nil and spellID ~= nil then
 		local key = UnitName(unitID).."-"..spellID
 		if EndEffectConditions[eveName]~= nil then
@@ -1792,6 +1918,9 @@ end
 function MageGate:UNIT_SPELLCAST_FAILED_QUIET(eveName, unitID,  lineID, spellID)
 	DebugSpell("FAILED_QUIET", unitID, spellID)
 	if not ShouldHandle(unitID, spellID) then
+		return
+	end
+	if HandleRitual("FAILED_QUIET", unitID, lineID, spellID) then
 		return
 	end
 	if UnitName(unitID) ~= nil and spellID ~= nil then
